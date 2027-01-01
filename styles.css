@@ -487,6 +487,43 @@ html, body {
   font-size: 12px;
 }
 
+.pdf-link-group {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+}
+
+.pdf-link-group .pdf-link {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.pdf-del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border: 1px solid var(--link-border);
+  border-left: none;
+  border-radius: 0 5px 5px 0;
+  background: var(--link-bg);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pdf-del-btn:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: var(--err-border);
+  color: var(--err);
+}
+
+.pdf-del-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
 .inline-upload-btn {
   display: inline-flex;
   align-items: center;
@@ -1112,6 +1149,24 @@ mark {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.upload-match-banner.is-verified {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.upload-match-banner.is-mismatch {
+  background: var(--err-bg);
+  border-color: var(--err-border);
+  color: var(--err);
+}
+
+.upload-match-banner.is-warn {
+  background: var(--note-bg);
+  border-color: var(--note-border);
+  color: var(--note-text);
 }
 
 .upload-review {

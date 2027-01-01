@@ -962,12 +962,12 @@
     const highlightAll = state.scope === "all" ? terms : [];
     const titleHtml = highlightText(paper.title || "(Untitled)", highlightAll);
 
-    // Citation Key with clickable Google Drive PDF link (or inline ↑ PDF upload button when missing)
+    // Citation Key with clickable Google Drive PDF link (+ delete button) or inline ↑ PDF button when missing
     const pdfHref = safeHttpUrl(paper.pdfUrl);
     const ckLabel = escapeHtml(paper.citationKey || "Open PDF");
     const citeHtml = pdfHref
-      ? `<a class="pdf-link" href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer" title="Open PDF in Google Drive">PDF · ${ckLabel} ↗</a>`
-      : `<span class="cite-plain" title="No Google Drive PDF linked yet">${ckLabel}</span><button type="button" class="inline-upload-btn" title="Upload PDF, auto-rename to Storage, and link">↑ PDF</button>`;
+      ? `<span class="pdf-link-group"><a class="pdf-link" href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer" title="Open PDF in Google Drive">PDF · ${ckLabel} ↗</a><button type="button" class="pdf-del-btn" title="Delete PDF (moves Drive PDF to Trash &amp; unlinks Citation Key)" aria-label="Delete PDF">×</button></span>`
+      : `<span class="cite-plain" title="No Google Drive PDF linked yet">${ckLabel}</span><button type="button" class="inline-upload-btn" title="Upload PDF, verify match, auto-rename to Storage, and link">↑ PDF</button>`;
 
     const isReview = String(paper.type || "").toLowerCase() === "review";
     const typeHtml = paper.type
@@ -1087,6 +1087,10 @@
     if (inlineUpBtn) {
       inlineUpBtn.addEventListener("click", () => openUploadModal(paper));
     }
+    const delPdfBtn = article.querySelector(".pdf-del-btn");
+    if (delPdfBtn) {
+      delPdfBtn.addEventListener("click", () => handleDeletePdf(paper, delPdfBtn));
+    }
 
     const statusSelect = article.querySelector(".status-select");
     statusSelect.addEventListener("change", () => {
@@ -1200,12 +1204,61 @@
     return String(t || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   }
 
+  function titleTokenSimilarity(t1, t2) {
+    const tok = (s) =>
+      new Set(
+        normTitleStr(s)
+          .split(" ")
+          .filter((w) => w.length > 2)
+      );
+    const a = tok(t1);
+    const b = tok(t2);
+    if (!a.size || !b.size) return 0;
+    let inter = 0;
+    for (const w of a) {
+      if (b.has(w)) inter++;
+    }
+    const jaccard = inter / (a.size + b.size - inter);
+    const containment = inter / Math.min(a.size, b.size);
+    return Math.max(jaccard, Math.min(a.size, b.size) >= 4 ? 0.85 * containment : jaccard);
+  }
+
+  function checkTargetPdfMatch(targetPaper, extracted) {
+    const targetDoi = normDoiStr(targetPaper.doiLink);
+    const pdfDoi = normDoiStr(extracted.doiLink);
+    if (targetDoi && pdfDoi) {
+      if (targetDoi === pdfDoi) {
+        return { status: "verified", reason: `DOI verified (${pdfDoi})` };
+      }
+      return {
+        status: "mismatch",
+        reason: `PDF DOI (${pdfDoi}) does not match expected DOI (${targetDoi}).`,
+      };
+    }
+    const sim = titleTokenSimilarity(targetPaper.title, extracted.title);
+    if (sim >= 0.55) {
+      return { status: "verified", reason: "Title verified against target row" };
+    }
+    if (extracted.title && extracted.title.length >= 12) {
+      return {
+        status: "mismatch",
+        reason: `PDF title ("${extracted.title}") does not appear to match this paper.`,
+      };
+    }
+    return {
+      status: "unverified",
+      reason: "Could not read a DOI or clear title from this PDF (may be scanned). Verify manually before uploading.",
+    };
+  }
+
   function findExistingPaperMatch(extracted) {
     const doi = normDoiStr(extracted.doiLink);
     const title = normTitleStr(extracted.title);
     for (const p of state.papers) {
       if (doi && normDoiStr(p.doiLink) === doi) return p;
-      if (title && title.length >= 16 && normTitleStr(p.title) === title) return p;
+      if (title && title.length >= 16 && (normTitleStr(p.title) === title || titleTokenSimilarity(p.title, extracted.title) >= 0.78)) {
+        return p;
+      }
     }
     return null;
   }
@@ -1217,6 +1270,7 @@
       arrayBuffer: null,
       extracted: null,
       matchedPaper: targetPaper || null,
+      matchCheck: null,
       forceNew: false,
     };
     el.uploadFileInput.value = "";
@@ -1272,13 +1326,36 @@
 
     if (isAttach) {
       const mp = u.matchedPaper;
-      const switchHtml = !u.targetPaper
-        ? '<button type="button" class="link-btn" id="switchToNewPaperBtn">Add as separate new paper instead</button>'
-        : "";
-      el.uploadMatchNotice.innerHTML = `
-        <span><strong>Matched existing paper:</strong> <code>${escapeHtml(mp.citationKey)}</code> — ${escapeHtml(mp.title)}. Will save renamed PDF into <code>Ref_space/Storage</code> and link its Citation Key.</span>
-        ${switchHtml}
-      `;
+      const chk = u.matchCheck;
+      el.uploadMatchNotice.className = "upload-match-banner";
+
+      if (u.targetPaper && chk && chk.status === "mismatch") {
+        el.uploadMatchNotice.classList.add("is-mismatch");
+        const detectedTitle = (u.extracted && u.extracted.title) || (u.file && u.file.name) || "Unknown";
+        const detectedDoi = (u.extracted && u.extracted.doiLink) ? ` (${u.extracted.doiLink})` : "";
+        el.uploadMatchNotice.innerHTML = `
+          <span><strong>⚠️ Possible wrong PDF!</strong> ${escapeHtml(chk.reason)}<br/>Detected: <em>${escapeHtml(detectedTitle)}</em>${escapeHtml(detectedDoi)}. Double-check before uploading, or choose another PDF.</span>
+        `;
+        el.confirmUploadBtn.textContent = "Upload Anyway & Link";
+      } else if (u.targetPaper && chk && chk.status === "unverified") {
+        el.uploadMatchNotice.classList.add("is-warn");
+        el.uploadMatchNotice.innerHTML = `
+          <span><strong>Note:</strong> ${escapeHtml(chk.reason)} Will save into <code>Ref_space/Storage</code> under <code>${escapeHtml(mp.citationKey)}</code>.</span>
+        `;
+        el.confirmUploadBtn.textContent = "Upload & Link PDF";
+      } else {
+        el.uploadMatchNotice.classList.add("is-verified");
+        const switchHtml = !u.targetPaper
+          ? '<button type="button" class="link-btn" id="switchToNewPaperBtn">Add as separate new paper instead</button>'
+          : "";
+        const verifyNote = chk && chk.reason ? ` (${escapeHtml(chk.reason)})` : "";
+        el.uploadMatchNotice.innerHTML = `
+          <span><strong>✓ Verified match:</strong> <code>${escapeHtml(mp.citationKey)}</code>${verifyNote}. Will rename &amp; save into <code>Ref_space/Storage</code> and link its Citation Key.</span>
+          ${switchHtml}
+        `;
+        el.confirmUploadBtn.textContent = "Upload & Link PDF";
+      }
+
       el.uploadMatchNotice.classList.remove("hidden");
       const swBtn = $("switchToNewPaperBtn");
       if (swBtn) {
@@ -1288,9 +1365,8 @@
         });
       }
       el.uploadNewFields.classList.add("hidden");
-      el.confirmUploadBtn.textContent = "Upload & Link PDF";
     } else {
-      el.uploadMatchNotice.classList.add("hidden");
+      el.uploadMatchNotice.className = "upload-match-banner hidden";
       el.uploadNewFields.classList.remove("hidden");
       el.confirmUploadBtn.textContent = "Upload PDF & Add to Library";
     }
@@ -1319,17 +1395,6 @@
     el.confirmUploadBtn.classList.add("hidden");
 
     try {
-      // If explicitly attaching to a known row that already has full metadata & abstract, still read bytes fast!
-      if (state.upload.targetPaper && (state.upload.targetPaper.abstract || "").length >= 120) {
-        setUploadProgress(`Preparing "${file.name}" (${(file.size / 1024 / 1024).toFixed(2)} MB)...`);
-        state.upload.arrayBuffer = await file.arrayBuffer();
-        state.upload.extracted = { ...state.upload.targetPaper };
-        state.upload.matchedPaper = state.upload.targetPaper;
-        el.uploadProgress.classList.add("hidden");
-        renderUploadReview();
-        return;
-      }
-
       const existingKeys = new Set(state.papers.map((p) => (p.citationKey || "").toLowerCase()).filter(Boolean));
       const result = await window.RefSpacePDF.lookupMetadata(file, existingKeys, (msg) => {
         setUploadProgress(msg);
@@ -1338,6 +1403,11 @@
       state.upload.arrayBuffer = result.arrayBuffer;
       state.upload.extracted = result.extracted;
       state.upload.matchedPaper = state.upload.targetPaper || findExistingPaperMatch(result.extracted);
+      state.upload.matchCheck = state.upload.targetPaper
+        ? checkTargetPdfMatch(state.upload.targetPaper, result.extracted)
+        : state.upload.matchedPaper
+        ? { status: "verified", reason: "Auto-matched in Literature_Library" }
+        : null;
       state.upload.forceNew = false;
 
       // Populate editable form fields (used for new papers or if user switches to new)
@@ -1380,7 +1450,10 @@
       targetCitationKey = u.matchedPaper.citationKey;
       paperPayload = {
         title: u.matchedPaper.title,
-        doiLink: u.matchedPaper.doiLink,
+        authors: (u.extracted && u.extracted.authors) || "",
+        doiLink: u.matchedPaper.doiLink || (u.extracted && u.extracted.doiLink) || "",
+        journal: (u.extracted && u.extracted.journal) || "",
+        publishDate: (u.extracted && u.extracted.publishDate) || "",
         citationKey: u.matchedPaper.citationKey,
         abstract: (u.extracted && u.extracted.abstract) || "",
       };
@@ -1431,7 +1504,11 @@
           state.papers.find((p) => (p.citationKey || "").toLowerCase() === (res.citationKey || "").toLowerCase());
         if (target) {
           target.pdfUrl = res.pdfUrl;
-          if (res.abstractUpdated && paperPayload.abstract) {
+          if (res.backfilled && typeof res.backfilled === "object") {
+            for (const [k, v] of Object.entries(res.backfilled)) {
+              if (v && !target[k]) target[k] = v;
+            }
+          } else if (res.abstractUpdated && paperPayload.abstract) {
             target.abstract = paperPayload.abstract;
           }
           // Refresh any notification item for this paper too
@@ -1476,6 +1553,64 @@
     } finally {
       el.confirmUploadBtn.disabled = false;
       el.uploadChooseOtherBtn.disabled = false;
+    }
+  }
+
+  async function handleDeletePdf(paper, btnEl) {
+    if (!state.isLive) {
+      showToast("Connect Google Apps Script in Settings first to delete Drive PDFs.", true);
+      return;
+    }
+    const label = paper.citationKey || paper.title || "this paper";
+    const ok = window.confirm(
+      `Delete PDF for "${label}"?\n\nThis will move the PDF in Ref_space/Storage to Google Drive Trash and remove the PDF link from Citation Key (the paper row and your notes stay in Literature_Library).`
+    );
+    if (!ok) return;
+
+    const id = paperId(paper);
+    if (btnEl) btnEl.disabled = true;
+    state.rowSync.set(id, { state: "saving", msg: "Removing PDF..." });
+    renderRowSyncState(id);
+
+    try {
+      const res = await apiPost({
+        action: "delete_pdf",
+        citationKey: paper.citationKey,
+        title: paper.title,
+        pdfUrl: paper.pdfUrl,
+      });
+      paper.pdfUrl = "";
+      for (const n of state.notifications) {
+        if (n.id === id) n.pdfUrl = "";
+      }
+      state.syncedAt = res.updatedAt || new Date().toISOString();
+      saveNotifications();
+      saveCache();
+      state.rowSync.set(id, { state: "saved", msg: "PDF deleted & unlinked ✓" });
+      applyFiltersAndRender({ keepVisibleCount: true });
+      updateHeaderMeta();
+      showToast(
+        res.trashed
+          ? `Moved PDF for ${label} to Google Drive Trash & unlinked ✓`
+          : `Unlinked PDF for ${label} ✓`
+      );
+      setTimeout(() => {
+        const cur = state.rowSync.get(id);
+        if (cur && cur.state === "saved") {
+          state.rowSync.delete(id);
+          renderRowSyncState(id);
+        }
+      }, 2600);
+    } catch (err) {
+      const msg = String(err.message || err);
+      state.rowSync.delete(id);
+      renderRowSyncState(id);
+      if (btnEl) btnEl.disabled = false;
+      if (/Unsupported action/i.test(msg)) {
+        showToast("Please redeploy the latest Code.gs as a New version to enable Delete PDF.", true);
+      } else {
+        showToast(`Could not delete PDF: ${msg}`, true);
+      }
     }
   }
 

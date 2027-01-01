@@ -204,7 +204,7 @@ function doGet(e) {
         sheetName: sheet.getName(),
         spreadsheetUrl: SpreadsheetApp.getActiveSpreadsheet().getUrl(),
         rows: Math.max(0, sheet.getLastRow() - 1),
-        capabilities: { driveUpload: true, appendPapers: true },
+        capabilities: { driveUpload: true, driveDelete: true, appendPapers: true },
         syncedAt: new Date().toISOString()
       });
     }
@@ -459,11 +459,26 @@ function uploadPdf_(sheet, body) {
     const ckRt = SpreadsheetApp.newRichTextValue().setText(canonicalKey).setLinkUrl(saved.pdfUrl).build();
     ckCell.setRichTextValue(ckRt);
 
-    // Fill abstract if the existing row didn't have one yet and we extracted one from PDF/API
-    const curAbs = (existingRow[COL_ABSTRACT - 1] || "").trim();
-    const newAbs = String(paper.abstract || "").trim();
-    if (!curAbs && newAbs) {
-      sheet.getRange(rowNum, COL_ABSTRACT).setValue(newAbs);
+    // Backfill any blank core metadata fields (Abstract, Authors, DOI, Journal, Publish Date) if extracted
+    const backfilled = {};
+    const fillIfBlank = function (colIdx, key, val) {
+      const cur = (existingRow[colIdx - 1] || "").trim();
+      const nv = String(val || "").trim();
+      if (!cur && nv) {
+        sheet.getRange(rowNum, colIdx).setValue(nv);
+        backfilled[key] = nv;
+      }
+    };
+    fillIfBlank(COL_AUTHORS, "authors", paper.authors);
+    fillIfBlank(COL_JOURNAL, "journal", paper.journal);
+    fillIfBlank(COL_DATE, "publishDate", paper.publishDate);
+    fillIfBlank(COL_ABSTRACT, "abstract", paper.abstract);
+    const curDoi = (existingRow[COL_DOI - 1] || "").trim();
+    const newDoi = normalizeDoiUrl_(String(paper.doiLink || "").trim(), String(paper.doiLink || "").trim());
+    if (!curDoi && newDoi) {
+      const doiRt = SpreadsheetApp.newRichTextValue().setText(newDoi).setLinkUrl(newDoi).build();
+      sheet.getRange(rowNum, COL_DOI).setRichTextValue(doiRt);
+      backfilled.doiLink = newDoi;
     }
 
     SpreadsheetApp.flush();
@@ -476,7 +491,8 @@ function uploadPdf_(sheet, body) {
       title: canonicalTitle,
       fileName: saved.fileName,
       pdfUrl: saved.pdfUrl,
-      abstractUpdated: (!curAbs && Boolean(newAbs)),
+      abstractUpdated: Boolean(backfilled.abstract),
+      backfilled: backfilled,
       updatedAt: new Date().toISOString()
     };
   }
@@ -543,6 +559,62 @@ function uploadPdf_(sheet, body) {
   };
 }
 
+function extractDriveFileId_(url) {
+  const s = String(url || "").trim();
+  if (!s) return "";
+  let m = s.match(/\/file\/d\/([A-Za-z0-9_-]{10,})/);
+  if (m && m[1]) return m[1];
+  m = s.match(/[?&]id=([A-Za-z0-9_-]{10,})/);
+  if (m && m[1]) return m[1];
+  return "";
+}
+
+function deletePdf_(sheet, body) {
+  const rowNum = findRowByKeyOrTitle_(sheet, body.citationKey, body.title);
+  if (rowNum === -1) {
+    return { ok: false, error: "Paper not found in spreadsheet. Try syncing first." };
+  }
+
+  const ckCell = sheet.getRange(rowNum, COL_CITE_KEY);
+  const citeKey = (ckCell.getDisplayValue() || "").trim();
+  const pdfUrl = extractUrl_(ckCell.getRichTextValue(), ckCell.getFormula(), "");
+  const fileId = extractDriveFileId_(pdfUrl || body.pdfUrl);
+
+  let trashed = false;
+  let trashNote = "";
+  if (fileId) {
+    try {
+      const f = DriveApp.getFileById(fileId);
+      if (!f.isTrashed()) {
+        f.setTrashed(true);
+      }
+      trashed = true;
+    } catch (err) {
+      trashNote = "Drive file could not be trashed (it may already be deleted or inaccessible): " + String(err);
+    }
+  } else {
+    trashNote = "No Drive file ID found; unlinked cell only.";
+  }
+
+  // Clear hyperlink from Citation Key cell while keeping the Citation Key text
+  const plainRt = SpreadsheetApp.newRichTextValue().setText(citeKey).build();
+  ckCell.setRichTextValue(plainRt);
+  ckCell.setFontColor("#1A1A1A");
+  ckCell.setFontLine("none");
+  SpreadsheetApp.flush();
+
+  return {
+    ok: true,
+    action: "delete_pdf",
+    rowNumber: rowNum,
+    citationKey: citeKey,
+    trashedFileId: fileId,
+    trashed: trashed,
+    note: trashNote,
+    updatedAt: new Date().toISOString()
+  };
+}
+
 function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
@@ -571,6 +643,9 @@ function doPost(e) {
     }
     if (action === "upload_pdf") {
       return jsonOut_(uploadPdf_(sheet, body));
+    }
+    if (action === "delete_pdf") {
+      return jsonOut_(deletePdf_(sheet, body));
     }
 
     const rowNum = findRowByKeyOrTitle_(sheet, body.citationKey, body.title);
