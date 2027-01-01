@@ -28,6 +28,7 @@
     filterType: "",
     filterJournal: "",
     filterYear: "",
+    filterPdf: "",
     filterKeyword: "",
     filterNewIds: null, // Set of paperIds when filtering main list to newly added papers
     sortBy: "date_desc",
@@ -37,6 +38,14 @@
     rowSync: new Map(), // paperId -> { state: 'saving'|'saved'|'error', msg, retryFn }
     seenIds: new Set(),
     notifications: [], // [{ id, citationKey, title, journal, publishDate, pdfUrl, doiLink, keywords, discoveredAt, read }]
+    upload: {
+      targetPaper: null,
+      file: null,
+      arrayBuffer: null,
+      extracted: null,
+      matchedPaper: null,
+      forceNew: false,
+    },
     visibleCount: PAGE_SIZE,
     deferredInstallPrompt: null,
   };
@@ -45,6 +54,7 @@
   const $ = (id) => document.getElementById(id);
   const el = {
     syncMeta: $("syncMeta"),
+    uploadPdfBtn: $("uploadPdfBtn"),
     notifBtn: $("notifBtn"),
     notifBadge: $("notifBadge"),
     themeToggleBtn: $("themeToggleBtn"),
@@ -63,6 +73,7 @@
     filterType: $("filterType"),
     filterJournal: $("filterJournal"),
     filterYear: $("filterYear"),
+    filterPdf: $("filterPdf"),
     sortBy: $("sortBy"),
     toggleAllAbsBtn: $("toggleAllAbsBtn"),
     resetFiltersBtn: $("resetFiltersBtn"),
@@ -74,6 +85,30 @@
     showAllBtn: $("showAllBtn"),
     emptyState: $("emptyState"),
     emptyResetBtn: $("emptyResetBtn"),
+    uploadModal: $("uploadModal"),
+    uploadTitle: $("uploadTitle"),
+    closeUploadBtn: $("closeUploadBtn"),
+    uploadTargetBanner: $("uploadTargetBanner"),
+    uploadDropzone: $("uploadDropzone"),
+    uploadFileInput: $("uploadFileInput"),
+    uploadProgress: $("uploadProgress"),
+    uploadReviewWrap: $("uploadReviewWrap"),
+    uploadMatchNotice: $("uploadMatchNotice"),
+    uploadFilenamePreview: $("uploadFilenamePreview"),
+    uploadNewFields: $("uploadNewFields"),
+    upTitle: $("upTitle"),
+    upAuthors: $("upAuthors"),
+    upCiteKey: $("upCiteKey"),
+    upJournal: $("upJournal"),
+    upDoi: $("upDoi"),
+    upDate: $("upDate"),
+    upType: $("upType"),
+    upStatus: $("upStatus"),
+    upAbstract: $("upAbstract"),
+    upKeywords: $("upKeywords"),
+    uploadChooseOtherBtn: $("uploadChooseOtherBtn"),
+    cancelUploadBtn: $("cancelUploadBtn"),
+    confirmUploadBtn: $("confirmUploadBtn"),
     notifModal: $("notifModal"),
     notifUnreadSummary: $("notifUnreadSummary"),
     closeNotifBtn: $("closeNotifBtn"),
@@ -411,23 +446,10 @@
       const div = document.createElement("div");
       div.className = `notif-item ${item.read ? "" : "unread"}`;
 
-      const kws = item.keywords || [];
-      const tagsHtml = [];
-      for (const kw of kws) {
-        const low = kw.toLowerCase();
-        if (low === "ai-daily" || low === "q1" || low === "q2") {
-          tagsHtml.push(`<span class="notif-tag">${escapeHtml(kw)}</span>`);
-        } else if (low === "pdf-needed") {
-          tagsHtml.push(`<span class="notif-tag pdf-needed">PDF needed</span>`);
-        }
-      }
-      if (!item.pdfUrl && !kws.some((k) => k.toLowerCase() === "pdf-needed")) {
-        tagsHtml.push('<span class="notif-tag pdf-needed">No PDF linked</span>');
-      }
-
       const pdfHref = safeHttpUrl(item.pdfUrl);
       const doiHref = safeHttpUrl(item.doiLink);
       const when = formatSyncTime(item.discoveredAt);
+      const awaitingBadge = !pdfHref ? '<span class="notif-tag pdf-needed">Awaiting PDF</span>' : "";
 
       div.innerHTML = `
         <div class="notif-item-head">
@@ -439,10 +461,10 @@
           ${item.journal ? `<span class="meta-journal">${escapeHtml(item.journal)}</span>` : ""}
           ${item.publishDate ? `<span>${escapeHtml(item.publishDate)}</span>` : ""}
           ${when ? `<span>Synced ${escapeHtml(when)}</span>` : ""}
-          ${tagsHtml.join("")}
+          ${awaitingBadge}
         </div>
         <div class="notif-item-actions">
-          ${pdfHref ? `<a class="doi-link" href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer">Open PDF ↗</a>` : ""}
+          ${pdfHref ? `<a class="doi-link" href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer">Open PDF ↗</a>` : '<button type="button" class="link-btn notif-upload-pdf">↑ Upload PDF</button>'}
           ${doiHref ? `<a class="doi-link" href="${escapeHtml(doiHref)}" target="_blank" rel="noopener noreferrer">DOI ↗</a>` : ""}
           ${item.read ? "" : '<button type="button" class="link-btn mark-one-read">Mark read</button>'}
         </div>
@@ -455,6 +477,15 @@
         closeNotifModal();
         jumpToPaper(item.id);
       });
+
+      const upBtn = div.querySelector(".notif-upload-pdf");
+      if (upBtn) {
+        upBtn.addEventListener("click", () => {
+          const livePaper = state.papers.find((p) => paperId(p) === item.id) || null;
+          closeNotifModal();
+          openUploadModal(livePaper);
+        });
+      }
 
       const markOne = div.querySelector(".mark-one-read");
       if (markOne) {
@@ -480,6 +511,7 @@
     state.filterType = "";
     state.filterJournal = "";
     state.filterYear = "";
+    state.filterPdf = "";
     state.filterKeyword = "";
     state.filterNewIds = null;
     el.searchInput.value = "";
@@ -487,6 +519,7 @@
     el.filterType.value = "";
     el.filterJournal.value = "";
     el.filterYear.value = "";
+    el.filterPdf.value = "";
     state.expandedAbs.add(id);
 
     applyFiltersAndRender();
@@ -727,6 +760,8 @@
       if (state.filterType && p.type !== state.filterType) return false;
       if (state.filterJournal && p.journal !== state.filterJournal) return false;
       if (state.filterYear && extractYear(p.publishDate) !== state.filterYear) return false;
+      if (state.filterPdf === "has" && !safeHttpUrl(p.pdfUrl)) return false;
+      if (state.filterPdf === "missing" && safeHttpUrl(p.pdfUrl)) return false;
       if (kwFilterLower) {
         const hasKw = (p.keywords || []).some((k) => k.toLowerCase() === kwFilterLower);
         if (!hasKw) return false;
@@ -786,6 +821,7 @@
         state.filterType ||
         state.filterJournal ||
         state.filterYear ||
+        state.filterPdf ||
         state.filterKeyword ||
         state.filterNewIds
     );
@@ -926,12 +962,12 @@
     const highlightAll = state.scope === "all" ? terms : [];
     const titleHtml = highlightText(paper.title || "(Untitled)", highlightAll);
 
-    // Citation Key with clickable Google Drive PDF link
+    // Citation Key with clickable Google Drive PDF link (or inline ↑ PDF upload button when missing)
     const pdfHref = safeHttpUrl(paper.pdfUrl);
     const ckLabel = escapeHtml(paper.citationKey || "Open PDF");
     const citeHtml = pdfHref
       ? `<a class="pdf-link" href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer" title="Open PDF in Google Drive">PDF · ${ckLabel} ↗</a>`
-      : `<span class="cite-plain" title="No Google Drive PDF link on Citation Key">${ckLabel}</span>`;
+      : `<span class="cite-plain" title="No Google Drive PDF linked yet">${ckLabel}</span><button type="button" class="inline-upload-btn" title="Upload PDF, auto-rename to Storage, and link">↑ PDF</button>`;
 
     const isReview = String(paper.type || "").toLowerCase() === "review";
     const typeHtml = paper.type
@@ -1047,6 +1083,11 @@
     `;
 
     // Wire events
+    const inlineUpBtn = article.querySelector(".inline-upload-btn");
+    if (inlineUpBtn) {
+      inlineUpBtn.addEventListener("click", () => openUploadModal(paper));
+    }
+
     const statusSelect = article.querySelector(".status-select");
     statusSelect.addEventListener("change", () => {
       const val = statusSelect.value;
@@ -1147,6 +1188,295 @@
     }
 
     return article;
+  }
+
+  // ---------- PDF Upload, Metadata Extraction & Rename ----------
+
+  function normDoiStr(d) {
+    return String(d || "").replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").trim().toLowerCase();
+  }
+
+  function normTitleStr(t) {
+    return String(t || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  function findExistingPaperMatch(extracted) {
+    const doi = normDoiStr(extracted.doiLink);
+    const title = normTitleStr(extracted.title);
+    for (const p of state.papers) {
+      if (doi && normDoiStr(p.doiLink) === doi) return p;
+      if (title && title.length >= 16 && normTitleStr(p.title) === title) return p;
+    }
+    return null;
+  }
+
+  function resetUploadState(targetPaper = null) {
+    state.upload = {
+      targetPaper: targetPaper || null,
+      file: null,
+      arrayBuffer: null,
+      extracted: null,
+      matchedPaper: targetPaper || null,
+      forceNew: false,
+    };
+    el.uploadFileInput.value = "";
+    el.uploadProgress.classList.add("hidden");
+    el.uploadReviewWrap.classList.add("hidden");
+    el.uploadDropzone.classList.remove("hidden");
+    el.uploadChooseOtherBtn.classList.add("hidden");
+    el.confirmUploadBtn.classList.add("hidden");
+    el.confirmUploadBtn.disabled = false;
+
+    if (targetPaper) {
+      el.uploadTitle.textContent = "Attach PDF to Existing Paper";
+      el.uploadTargetBanner.innerHTML = `<span>Attaching to <strong>${escapeHtml(targetPaper.citationKey)}</strong> — ${escapeHtml(targetPaper.title)}</span>`;
+      el.uploadTargetBanner.classList.remove("hidden");
+    } else {
+      el.uploadTitle.textContent = "Upload PDF to Ref_space/Storage";
+      el.uploadTargetBanner.classList.add("hidden");
+      el.uploadTargetBanner.innerHTML = "";
+    }
+  }
+
+  function openUploadModal(targetPaper = null) {
+    resetUploadState(targetPaper);
+    el.uploadModal.classList.remove("hidden");
+  }
+
+  function closeUploadModal() {
+    el.uploadModal.classList.add("hidden");
+  }
+
+  function setUploadProgress(msg, kind = "") {
+    el.uploadProgress.textContent = msg;
+    el.uploadProgress.className = `settings-feedback ${kind}`;
+    el.uploadProgress.classList.remove("hidden");
+  }
+
+  function updateUploadFilenamePreview() {
+    const u = state.upload;
+    const isAttach = Boolean(u.matchedPaper && !u.forceNew);
+    const ck = isAttach ? u.matchedPaper.citationKey : el.upCiteKey.value.trim();
+    const title = isAttach ? u.matchedPaper.title : el.upTitle.value.trim();
+    el.uploadFilenamePreview.textContent = window.RefSpacePDF.sanitizeFilenamePreview(ck, title);
+  }
+
+  function renderUploadReview() {
+    const u = state.upload;
+    const isAttach = Boolean(u.matchedPaper && !u.forceNew);
+
+    el.uploadDropzone.classList.add("hidden");
+    el.uploadReviewWrap.classList.remove("hidden");
+    el.uploadChooseOtherBtn.classList.remove("hidden");
+    el.confirmUploadBtn.classList.remove("hidden");
+
+    if (isAttach) {
+      const mp = u.matchedPaper;
+      const switchHtml = !u.targetPaper
+        ? '<button type="button" class="link-btn" id="switchToNewPaperBtn">Add as separate new paper instead</button>'
+        : "";
+      el.uploadMatchNotice.innerHTML = `
+        <span><strong>Matched existing paper:</strong> <code>${escapeHtml(mp.citationKey)}</code> — ${escapeHtml(mp.title)}. Will save renamed PDF into <code>Ref_space/Storage</code> and link its Citation Key.</span>
+        ${switchHtml}
+      `;
+      el.uploadMatchNotice.classList.remove("hidden");
+      const swBtn = $("switchToNewPaperBtn");
+      if (swBtn) {
+        swBtn.addEventListener("click", () => {
+          u.forceNew = true;
+          renderUploadReview();
+        });
+      }
+      el.uploadNewFields.classList.add("hidden");
+      el.confirmUploadBtn.textContent = "Upload & Link PDF";
+    } else {
+      el.uploadMatchNotice.classList.add("hidden");
+      el.uploadNewFields.classList.remove("hidden");
+      el.confirmUploadBtn.textContent = "Upload PDF & Add to Library";
+    }
+
+    updateUploadFilenamePreview();
+  }
+
+  async function handlePdfFileSelected(file) {
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
+      setUploadProgress("Please select a valid .pdf file.", "err");
+      return;
+    }
+    const maxBytes = 35 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setUploadProgress(
+        `This PDF is ${(file.size / 1024 / 1024).toFixed(1)} MB (Apps Script supports up to ~35 MB). Please drop it into Ref_space/Storage manually.`,
+        "err"
+      );
+      return;
+    }
+
+    state.upload.file = file;
+    el.uploadDropzone.classList.add("hidden");
+    el.uploadReviewWrap.classList.add("hidden");
+    el.confirmUploadBtn.classList.add("hidden");
+
+    try {
+      // If explicitly attaching to a known row that already has full metadata & abstract, still read bytes fast!
+      if (state.upload.targetPaper && (state.upload.targetPaper.abstract || "").length >= 120) {
+        setUploadProgress(`Preparing "${file.name}" (${(file.size / 1024 / 1024).toFixed(2)} MB)...`);
+        state.upload.arrayBuffer = await file.arrayBuffer();
+        state.upload.extracted = { ...state.upload.targetPaper };
+        state.upload.matchedPaper = state.upload.targetPaper;
+        el.uploadProgress.classList.add("hidden");
+        renderUploadReview();
+        return;
+      }
+
+      const existingKeys = new Set(state.papers.map((p) => (p.citationKey || "").toLowerCase()).filter(Boolean));
+      const result = await window.RefSpacePDF.lookupMetadata(file, existingKeys, (msg) => {
+        setUploadProgress(msg);
+      });
+
+      state.upload.arrayBuffer = result.arrayBuffer;
+      state.upload.extracted = result.extracted;
+      state.upload.matchedPaper = state.upload.targetPaper || findExistingPaperMatch(result.extracted);
+      state.upload.forceNew = false;
+
+      // Populate editable form fields (used for new papers or if user switches to new)
+      const ex = result.extracted;
+      el.upTitle.value = ex.title || "";
+      el.upAuthors.value = ex.authors || "";
+      el.upCiteKey.value = ex.citationKey || "";
+      el.upJournal.value = ex.journal || "";
+      el.upDoi.value = ex.doiLink || "";
+      el.upDate.value = ex.publishDate || "";
+      el.upType.value = ex.type || "Article";
+      el.upStatus.value = ex.status || "To Read";
+      el.upAbstract.value = ex.abstract || "";
+      el.upKeywords.value = "";
+
+      el.uploadProgress.classList.add("hidden");
+      renderUploadReview();
+    } catch (err) {
+      el.uploadDropzone.classList.remove("hidden");
+      setUploadProgress(`Failed to read PDF: ${err.message}`, "err");
+    }
+  }
+
+  async function handleConfirmUploadPdf() {
+    if (!state.isLive) {
+      setUploadProgress("Connect your Google Apps Script URL & PIN in Settings first to upload PDFs to Storage & Literature_Library.", "err");
+      return;
+    }
+    const u = state.upload;
+    if (!u.arrayBuffer) {
+      setUploadProgress("No PDF loaded yet.", "err");
+      return;
+    }
+
+    const isAttach = Boolean(u.matchedPaper && !u.forceNew);
+    let paperPayload;
+    let targetCitationKey = "";
+
+    if (isAttach) {
+      targetCitationKey = u.matchedPaper.citationKey;
+      paperPayload = {
+        title: u.matchedPaper.title,
+        doiLink: u.matchedPaper.doiLink,
+        citationKey: u.matchedPaper.citationKey,
+        abstract: (u.extracted && u.extracted.abstract) || "",
+      };
+    } else {
+      const title = el.upTitle.value.trim();
+      const citeKey = el.upCiteKey.value.trim();
+      if (!title || !citeKey) {
+        setUploadProgress("Title and Citation Key are required.", "err");
+        return;
+      }
+      const kws = el.upKeywords.value
+        .split(/[;,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      paperPayload = {
+        title,
+        authors: el.upAuthors.value.trim(),
+        doiLink: el.upDoi.value.trim(),
+        journal: el.upJournal.value.trim(),
+        publishDate: el.upDate.value.trim(),
+        citationKey: citeKey,
+        status: el.upStatus.value,
+        type: el.upType.value || "Article",
+        abstract: el.upAbstract.value.trim(),
+        keywords: kws,
+      };
+    }
+
+    el.confirmUploadBtn.disabled = true;
+    el.uploadChooseOtherBtn.disabled = true;
+    setUploadProgress("Uploading renamed PDF to Ref_space/Storage & updating Literature_Library...");
+
+    try {
+      const pdfBase64 = window.RefSpacePDF.arrayBufferToBase64(u.arrayBuffer);
+      const res = await apiPost({
+        action: "upload_pdf",
+        mode: isAttach ? "attach" : "add_or_attach",
+        targetCitationKey,
+        pdfBase64,
+        paper: paperPayload,
+      });
+
+      state.syncedAt = res.updatedAt || new Date().toISOString();
+
+      if (res.mode === "attached") {
+        const target =
+          u.matchedPaper ||
+          state.papers.find((p) => (p.citationKey || "").toLowerCase() === (res.citationKey || "").toLowerCase());
+        if (target) {
+          target.pdfUrl = res.pdfUrl;
+          if (res.abstractUpdated && paperPayload.abstract) {
+            target.abstract = paperPayload.abstract;
+          }
+          // Refresh any notification item for this paper too
+          const tid = paperId(target);
+          for (const n of state.notifications) {
+            if (n.id === tid) n.pdfUrl = res.pdfUrl;
+          }
+          saveNotifications();
+        }
+        saveCache();
+        applyFiltersAndRender({ keepVisibleCount: true });
+        updateHeaderMeta();
+        closeUploadModal();
+        showToast(`Saved "${res.fileName}" to Storage & linked ✓`);
+      } else {
+        const addedPaper = {
+          rowNumber: res.rowNumber,
+          ...(res.paper || paperPayload),
+          citationKey: res.citationKey || paperPayload.citationKey,
+          pdfUrl: res.pdfUrl,
+        };
+        state.papers.unshift(addedPaper);
+        state.seenIds.add(paperId(addedPaper));
+        saveNotifications();
+        saveCache();
+        populateFilterOptions();
+        updateHeaderMeta();
+        closeUploadModal();
+        jumpToPaper(paperId(addedPaper));
+        showToast(`Saved "${res.fileName}" to Storage & added to Library ✓`);
+      }
+    } catch (err) {
+      const msg = String(err.message || err);
+      if (/Unsupported action/i.test(msg)) {
+        setUploadProgress(
+          "Your deployed Apps Script is an older version. Paste the latest Code.gs into Google Sheets → Extensions → Apps Script, deploy a New version (and approve Drive permission), then retry.",
+          "err"
+        );
+      } else {
+        setUploadProgress(`Upload failed: ${msg}`, "err");
+      }
+    } finally {
+      el.confirmUploadBtn.disabled = false;
+      el.uploadChooseOtherBtn.disabled = false;
+    }
   }
 
   // ---------- Settings Modal ----------
@@ -1251,6 +1581,10 @@
       state.filterYear = el.filterYear.value;
       applyFiltersAndRender();
     });
+    el.filterPdf.addEventListener("change", () => {
+      state.filterPdf = el.filterPdf.value;
+      applyFiltersAndRender();
+    });
     el.sortBy.addEventListener("change", () => {
       state.sortBy = el.sortBy.value;
       applyFiltersAndRender();
@@ -1268,6 +1602,7 @@
       state.filterType = "";
       state.filterJournal = "";
       state.filterYear = "";
+      state.filterPdf = "";
       state.filterKeyword = "";
       state.filterNewIds = null;
       el.searchInput.value = "";
@@ -1275,6 +1610,7 @@
       el.filterType.value = "";
       el.filterJournal.value = "";
       el.filterYear.value = "";
+      el.filterPdf.value = "";
       applyFiltersAndRender();
     };
     el.resetFiltersBtn.addEventListener("click", resetAll);
@@ -1291,6 +1627,43 @@
       state.visibleCount = state.filtered.length;
       renderPaperList(parseQueryTerms(state.query));
     });
+
+    // Upload PDF modal events
+    el.uploadPdfBtn.addEventListener("click", () => openUploadModal(null));
+    el.closeUploadBtn.addEventListener("click", closeUploadModal);
+    el.cancelUploadBtn.addEventListener("click", closeUploadModal);
+    el.uploadModal.addEventListener("click", (e) => {
+      if (e.target === el.uploadModal) closeUploadModal();
+    });
+    el.uploadDropzone.addEventListener("click", () => el.uploadFileInput.click());
+    el.uploadDropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        el.uploadFileInput.click();
+      }
+    });
+    el.uploadFileInput.addEventListener("change", () => {
+      if (el.uploadFileInput.files && el.uploadFileInput.files[0]) {
+        handlePdfFileSelected(el.uploadFileInput.files[0]);
+      }
+    });
+    el.uploadDropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      el.uploadDropzone.classList.add("dragover");
+    });
+    el.uploadDropzone.addEventListener("dragleave", () => {
+      el.uploadDropzone.classList.remove("dragover");
+    });
+    el.uploadDropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.uploadDropzone.classList.remove("dragover");
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) handlePdfFileSelected(file);
+    });
+    el.uploadChooseOtherBtn.addEventListener("click", () => resetUploadState(state.upload.targetPaper));
+    el.upTitle.addEventListener("input", updateUploadFilenamePreview);
+    el.upCiteKey.addEventListener("input", updateUploadFilenamePreview);
+    el.confirmUploadBtn.addEventListener("click", handleConfirmUploadPdf);
 
     el.notifBtn.addEventListener("click", openNotifModal);
     el.closeNotifBtn.addEventListener("click", closeNotifModal);
@@ -1344,6 +1717,10 @@
     // Keyboard shortcuts: "/" focuses search, "Escape" closes modals
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (!el.uploadModal.classList.contains("hidden")) {
+          closeUploadModal();
+          return;
+        }
         if (!el.notifModal.classList.contains("hidden")) {
           closeNotifModal();
           return;

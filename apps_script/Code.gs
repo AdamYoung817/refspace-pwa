@@ -15,6 +15,7 @@
 
 const API_SECRET = "CHANGE_ME_TO_YOUR_PIN";
 const SHEET_NAME = "Literature";
+const STORAGE_FOLDER_ID = "YOUR_STORAGE_FOLDER_ID";
 
 // 1-indexed column positions matching Literature_Library
 const COL_TITLE = 1;        // A
@@ -203,6 +204,7 @@ function doGet(e) {
         sheetName: sheet.getName(),
         spreadsheetUrl: SpreadsheetApp.getActiveSpreadsheet().getUrl(),
         rows: Math.max(0, sheet.getLastRow() - 1),
+        capabilities: { driveUpload: true, appendPapers: true },
         syncedAt: new Date().toISOString()
       });
     }
@@ -353,6 +355,194 @@ function appendPapers_(sheet, inputPapers) {
   };
 }
 
+function sanitizePdfFilename_(citationKey, title) {
+  const ck = String(citationKey || "Paper").trim().replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_");
+  let t = String(title || "").replace(/[<>:"/\\|?*\x00-\x1f]+/g, " ").replace(/\s+/g, " ").trim().replace(/^[.\s]+|[.\s]+$/g, "");
+  const maxTitleLen = Math.max(40, 185 - ck.length - 5);
+  if (t.length > maxTitleLen) {
+    t = t.slice(0, maxTitleLen).replace(/\s+\S*$/, "").replace(/[\s.,\-–]+$/, "");
+  }
+  return t ? (ck + " " + t + ".pdf") : (ck + ".pdf");
+}
+
+function savePdfToStorage_(fileName, pdfBase64) {
+  if (!STORAGE_FOLDER_ID || STORAGE_FOLDER_ID === "YOUR_STORAGE_FOLDER_ID") {
+    throw new Error("STORAGE_FOLDER_ID is not set in Code.gs.");
+  }
+  const cleanB64 = String(pdfBase64 || "").replace(/^data:application\/pdf;base64,/i, "").trim();
+  if (!cleanB64) {
+    throw new Error("Empty PDF data received.");
+  }
+  const bytes = Utilities.base64Decode(cleanB64);
+  if (!bytes || bytes.length < 1024) {
+    throw new Error("PDF file appears empty or invalid.");
+  }
+
+  const folder = DriveApp.getFolderById(STORAGE_FOLDER_ID);
+  // Avoid creating duplicate copies if a file with the exact same name already exists in Storage
+  const existing = folder.getFilesByName(fileName);
+  let file;
+  if (existing.hasNext()) {
+    file = existing.next();
+  } else {
+    const blob = Utilities.newBlob(bytes, "application/pdf", fileName);
+    file = folder.createFile(blob);
+  }
+  const fid = file.getId();
+  return {
+    fileId: fid,
+    fileName: file.getName(),
+    pdfUrl: "https://drive.google.com/file/d/" + fid + "/view?usp=drivesdk"
+  };
+}
+
+function findRowForUpload_(sheet, targetKey, doiLink, citationKey, title) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return -1;
+  const numRows = lastRow - 1;
+  const vals = sheet.getRange(2, 1, numRows, COL_CITE_KEY).getDisplayValues();
+
+  const normKey = function (s) { return String(s || "").trim().toLowerCase(); };
+  const normDoi = function (s) { return String(s || "").replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").trim().toLowerCase(); };
+  const normTitle = function (s) { return String(s || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); };
+
+  const tKey = normKey(targetKey);
+  if (tKey) {
+    for (let i = 0; i < numRows; i++) {
+      if (normKey(vals[i][COL_CITE_KEY - 1]) === tKey) return i + 2;
+    }
+  }
+
+  const pDoi = normDoi(doiLink);
+  if (pDoi) {
+    const doiRich = sheet.getRange(2, COL_DOI, numRows, 1).getRichTextValues();
+    const doiFormulas = sheet.getRange(2, COL_DOI, numRows, 1).getFormulas();
+    for (let i = 0; i < numRows; i++) {
+      const disp = (vals[i][COL_DOI - 1] || "").trim();
+      const url = normalizeDoiUrl_(extractUrl_(doiRich[i][0], doiFormulas[i][0], disp), disp);
+      if (normDoi(url || disp) === pDoi) return i + 2;
+    }
+  }
+
+  const cKey = normKey(citationKey);
+  if (cKey) {
+    for (let i = 0; i < numRows; i++) {
+      if (normKey(vals[i][COL_CITE_KEY - 1]) === cKey) return i + 2;
+    }
+  }
+
+  const pTitle = normTitle(title);
+  if (pTitle) {
+    for (let i = 0; i < numRows; i++) {
+      if (normTitle(vals[i][COL_TITLE - 1]) === pTitle) return i + 2;
+    }
+  }
+
+  return -1;
+}
+
+function uploadPdf_(sheet, body) {
+  const paper = body.paper || {};
+  const targetKey = String(body.targetCitationKey || "").trim();
+  const rowNum = findRowForUpload_(sheet, targetKey, paper.doiLink, paper.citationKey, paper.title);
+
+  // Case 1: Attach PDF to an existing row in Literature_Library
+  if (rowNum >= 2) {
+    const existingRow = sheet.getRange(rowNum, 1, 1, COL_ABSTRACT).getDisplayValues()[0];
+    const canonicalTitle = (existingRow[COL_TITLE - 1] || paper.title || "").trim();
+    const canonicalKey = (existingRow[COL_CITE_KEY - 1] || paper.citationKey || "").trim();
+    const fileName = sanitizePdfFilename_(canonicalKey, canonicalTitle);
+    const saved = savePdfToStorage_(fileName, body.pdfBase64);
+
+    // Link Citation Key cell (Col F) directly to the newly uploaded Google Drive PDF
+    const ckCell = sheet.getRange(rowNum, COL_CITE_KEY);
+    const ckRt = SpreadsheetApp.newRichTextValue().setText(canonicalKey).setLinkUrl(saved.pdfUrl).build();
+    ckCell.setRichTextValue(ckRt);
+
+    // Fill abstract if the existing row didn't have one yet and we extracted one from PDF/API
+    const curAbs = (existingRow[COL_ABSTRACT - 1] || "").trim();
+    const newAbs = String(paper.abstract || "").trim();
+    if (!curAbs && newAbs) {
+      sheet.getRange(rowNum, COL_ABSTRACT).setValue(newAbs);
+    }
+
+    SpreadsheetApp.flush();
+    return {
+      ok: true,
+      action: "upload_pdf",
+      mode: "attached",
+      rowNumber: rowNum,
+      citationKey: canonicalKey,
+      title: canonicalTitle,
+      fileName: saved.fileName,
+      pdfUrl: saved.pdfUrl,
+      abstractUpdated: (!curAbs && Boolean(newAbs)),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  // Case 2: Brand-new paper — save renamed PDF to Storage and append linked row to Literature_Library
+  const title = String(paper.title || "").trim();
+  const citeKey = String(paper.citationKey || "").trim();
+  if (!title || !citeKey) {
+    return { ok: false, error: "Title and Citation Key are required to add a new paper." };
+  }
+
+  // Ensure Citation Key is unique before naming the file
+  const lastRow = sheet.getLastRow();
+  const existingKeys = {};
+  if (lastRow >= 2) {
+    const keys = sheet.getRange(2, COL_CITE_KEY, lastRow - 1, 1).getDisplayValues();
+    for (let i = 0; i < keys.length; i++) {
+      const k = (keys[i][0] || "").trim().toLowerCase();
+      if (k) existingKeys[k] = true;
+    }
+  }
+  let finalKey = citeKey;
+  if (existingKeys[finalKey.toLowerCase()]) {
+    const suffixes = "abcdefghijklmnopqrstuvwxyz";
+    for (let s = 0; s < suffixes.length; s++) {
+      if (!existingKeys[(citeKey + suffixes[s]).toLowerCase()]) {
+        finalKey = citeKey + suffixes[s];
+        break;
+      }
+    }
+  }
+
+  const fileName = sanitizePdfFilename_(finalKey, title);
+  const saved = savePdfToStorage_(fileName, body.pdfBase64);
+
+  const newPaper = {
+    title: title,
+    authors: String(paper.authors || "").trim(),
+    doiLink: String(paper.doiLink || "").trim(),
+    journal: String(paper.journal || "").trim(),
+    publishDate: String(paper.publishDate || "").trim(),
+    citationKey: finalKey,
+    pdfUrl: saved.pdfUrl,
+    status: String(paper.status || "To Read").trim(),
+    type: String(paper.type || "Article").trim(),
+    abstract: String(paper.abstract || "").trim(),
+    keywords: Array.isArray(paper.keywords) ? paper.keywords : []
+  };
+
+  const appendRes = appendPapers_(sheet, [newPaper]);
+  const addedItem = (appendRes.added && appendRes.added[0]) || null;
+
+  return {
+    ok: true,
+    action: "upload_pdf",
+    mode: "added",
+    rowNumber: addedItem ? addedItem.rowNumber : sheet.getLastRow(),
+    citationKey: addedItem ? addedItem.citationKey : finalKey,
+    title: title,
+    fileName: saved.fileName,
+    pdfUrl: saved.pdfUrl,
+    paper: newPaper,
+    updatedAt: new Date().toISOString()
+  };
+}
+
 function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
@@ -369,7 +559,7 @@ function doPost(e) {
       return jsonOut_({ ok: false, error: "Unauthorized: invalid PIN / secret token." });
     }
 
-    if (!lock.tryLock(15000)) {
+    if (!lock.tryLock(25000)) {
       return jsonOut_({ ok: false, error: "Spreadsheet is busy, please retry in a moment." });
     }
 
@@ -378,6 +568,9 @@ function doPost(e) {
 
     if (action === "append_papers") {
       return jsonOut_(appendPapers_(sheet, body.papers));
+    }
+    if (action === "upload_pdf") {
+      return jsonOut_(uploadPdf_(sheet, body));
     }
 
     const rowNum = findRowByKeyOrTitle_(sheet, body.citationKey, body.title);

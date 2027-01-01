@@ -1,8 +1,9 @@
-const CACHE_NAME = "refspace-pwa-v5";
+const CACHE_NAME = "refspace-pwa-v7";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css",
+  "./pdf_upload.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icons/icon-192.png",

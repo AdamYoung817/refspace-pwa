@@ -35,6 +35,7 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="uploadPdfBtn" class="btn btn-ghost" type="button" title="Upload a PDF to auto-rename, save to Storage, and link">↑ Upload PDF</button>
         <button id="notifBtn" class="btn btn-ghost notif-btn" type="button" title="Newly added papers" aria-label="Newly added papers">
           <span aria-hidden="true">🔔</span>
           <span class="notif-label">New</span>
@@ -111,6 +112,12 @@
           <option value="">All Years</option>
         </select>
 
+        <select id="filterPdf" aria-label="Filter by PDF availability">
+          <option value="">All PDFs</option>
+          <option value="has">Has PDF</option>
+          <option value="missing">Missing PDF</option>
+        </select>
+
         <select id="sortBy" aria-label="Sort papers">
           <option value="date_desc">Sort: Newest first</option>
           <option value="date_asc">Sort: Oldest first</option>
@@ -140,6 +147,115 @@
       <button id="emptyResetBtn" class="btn btn-ghost" type="button">Clear search &amp; filters</button>
     </div>
   </main>
+
+  <!-- Upload PDF Modal -->
+  <div id="uploadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="uploadTitle">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h2 id="uploadTitle">Upload PDF to Ref_space/Storage</h2>
+        <button id="closeUploadBtn" class="icon-btn" type="button" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body upload-modal-body">
+        <div id="uploadTargetBanner" class="upload-match-banner hidden"></div>
+
+        <div id="uploadDropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop a PDF file">
+          <input id="uploadFileInput" type="file" accept="application/pdf,.pdf" class="hidden" />
+          <div class="dropzone-main">Drop a PDF here or <strong>click to browse</strong></div>
+          <div class="dropzone-sub">Auto-extracts metadata, renames to <code>&lt;CitationKey&gt; &lt;Title&gt;.pdf</code>, saves to <code>Storage</code>, and links in Google Sheets (max 35 MB).</div>
+        </div>
+
+        <div id="uploadProgress" class="settings-feedback hidden"></div>
+
+        <div id="uploadReviewWrap" class="upload-review hidden">
+          <div id="uploadMatchNotice" class="upload-match-banner hidden"></div>
+
+          <div class="filename-preview">
+            <span class="filename-preview-label">Storage filename:</span>
+            <code id="uploadFilenamePreview"></code>
+          </div>
+
+          <div id="uploadNewFields" class="upload-fields">
+            <label class="field">
+              <span>Title</span>
+              <input id="upTitle" type="text" autocomplete="off" />
+            </label>
+
+            <div class="field-grid">
+              <label class="field">
+                <span>Authors (<code>Family, F.; ...</code>)</span>
+                <input id="upAuthors" type="text" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Citation Key</span>
+                <input id="upCiteKey" type="text" autocomplete="off" />
+              </label>
+            </div>
+
+            <div class="field-grid">
+              <label class="field">
+                <span>Journal</span>
+                <input id="upJournal" type="text" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>DOI Link</span>
+                <input id="upDoi" type="text" autocomplete="off" />
+              </label>
+            </div>
+
+            <div class="field-grid-3">
+              <label class="field">
+                <span>Publish Date</span>
+                <input id="upDate" type="text" placeholder="YYYY-MM-DD" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Type</span>
+                <select id="upType">
+                  <option value="Article">Article</option>
+                  <option value="Review">Review</option>
+                  <option value="Conference">Conference</option>
+                  <option value="Book Chapter">Book Chapter</option>
+                  <option value="Book">Book</option>
+                  <option value="Thesis">Thesis</option>
+                  <option value="Preprint">Preprint</option>
+                  <option value="Report">Report</option>
+                  <option value="Standard">Standard</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Status</span>
+                <select id="upStatus">
+                  <option value="To Read">To Read</option>
+                  <option value="Reading">Reading</option>
+                  <option value="Read">Read</option>
+                  <option value="Key Ref">Key Ref</option>
+                  <option value="">None</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Abstract</span>
+              <textarea id="upAbstract" rows="4"></textarea>
+            </label>
+
+            <label class="field">
+              <span>Keywords &amp; Notes (optional, separate with <code>;</code>)</span>
+              <input id="upKeywords" type="text" placeholder="e.g. WAAM; 316L; Fatigue" autocomplete="off" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="uploadChooseOtherBtn" class="btn btn-ghost hidden" type="button">Choose another PDF</button>
+        <div class="modal-footer-right">
+          <button id="cancelUploadBtn" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="confirmUploadBtn" class="btn btn-primary hidden" type="button">Upload &amp; Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Notifications Modal (In-App Newly Added Papers) -->
   <div id="notifModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="notifTitle">
@@ -227,6 +343,7 @@
   <!-- Toast notification -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
+  <script src="./pdf_upload.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
