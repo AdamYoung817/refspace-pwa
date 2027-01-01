@@ -5,6 +5,8 @@
     config: "refspace_config_v1",
     cache: "refspace_cache_v1",
     theme: "refspace_theme_v1",
+    seen: "refspace_seen_v1",
+    notifs: "refspace_notifs_v1",
   };
 
   const DEFAULT_SHEET_URL = "";
@@ -27,11 +29,14 @@
     filterJournal: "",
     filterYear: "",
     filterKeyword: "",
+    filterNewIds: null, // Set of paperIds when filtering main list to newly added papers
     sortBy: "date_desc",
     expandAllAbs: false,
     expandedAbs: new Set(),
     editingKw: null, // { paperId, index }
     rowSync: new Map(), // paperId -> { state: 'saving'|'saved'|'error', msg, retryFn }
+    seenIds: new Set(),
+    notifications: [], // [{ id, citationKey, title, journal, publishDate, pdfUrl, doiLink, keywords, discoveredAt, read }]
     visibleCount: PAGE_SIZE,
     deferredInstallPrompt: null,
   };
@@ -40,6 +45,8 @@
   const $ = (id) => document.getElementById(id);
   const el = {
     syncMeta: $("syncMeta"),
+    notifBtn: $("notifBtn"),
+    notifBadge: $("notifBadge"),
     themeToggleBtn: $("themeToggleBtn"),
     themeColorMeta: $("themeColorMeta"),
     openSheetLink: $("openSheetLink"),
@@ -67,6 +74,13 @@
     showAllBtn: $("showAllBtn"),
     emptyState: $("emptyState"),
     emptyResetBtn: $("emptyResetBtn"),
+    notifModal: $("notifModal"),
+    notifUnreadSummary: $("notifUnreadSummary"),
+    closeNotifBtn: $("closeNotifBtn"),
+    filterNewInListBtn: $("filterNewInListBtn"),
+    markAllReadBtn: $("markAllReadBtn"),
+    clearNotifBtn: $("clearNotifBtn"),
+    notifList: $("notifList"),
     settingsModal: $("settingsModal"),
     closeSettingsBtn: $("closeSettingsBtn"),
     cancelSettingsBtn: $("cancelSettingsBtn"),
@@ -256,6 +270,239 @@
     }
   }
 
+  // ---------- In-App Notifications ----------
+
+  function loadNotifications() {
+    try {
+      const seenRaw = localStorage.getItem(STORAGE_KEYS.seen);
+      if (seenRaw) {
+        const arr = JSON.parse(seenRaw);
+        if (Array.isArray(arr)) state.seenIds = new Set(arr);
+      }
+      const notifsRaw = localStorage.getItem(STORAGE_KEYS.notifs);
+      if (notifsRaw) {
+        const arr = JSON.parse(notifsRaw);
+        if (Array.isArray(arr)) state.notifications = arr;
+      }
+    } catch {
+      state.seenIds = new Set();
+      state.notifications = [];
+    }
+  }
+
+  function saveNotifications() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.seen, JSON.stringify([...state.seenIds]));
+      localStorage.setItem(STORAGE_KEYS.notifs, JSON.stringify(state.notifications.slice(0, 100)));
+    } catch {}
+  }
+
+  function isRecentAiDaily(paper) {
+    const kws = paper.keywords || [];
+    const hasAiDaily = kws.some((k) => k.toLowerCase() === "ai-daily");
+    if (!hasAiDaily) return false;
+    const addedTag = kws.find((k) => /^added:\d{4}-\d{2}-\d{2}$/i.test(k));
+    if (!addedTag) return true;
+    const dt = new Date(addedTag.slice(6) + "T00:00:00Z");
+    if (Number.isNaN(dt.getTime())) return true;
+    const ageDays = (Date.now() - dt.getTime()) / (1000 * 60 * 60 * 24);
+    return ageDays <= 7;
+  }
+
+  function recordNewPapersFromSync(papers) {
+    const isFirstBaseline = state.seenIds.size === 0;
+    const byId = new Map();
+    for (const p of papers) {
+      byId.set(paperId(p), p);
+    }
+
+    // Refresh metadata on any existing notification items (e.g. if user added PDF later)
+    for (const n of state.notifications) {
+      const live = byId.get(n.id);
+      if (live) {
+        n.pdfUrl = live.pdfUrl || "";
+        n.doiLink = live.doiLink || n.doiLink;
+        n.keywords = live.keywords || n.keywords;
+      }
+    }
+
+    const newlyAdded = [];
+    const nowIso = new Date().toISOString();
+    const existingNotifIds = new Set(state.notifications.map((n) => n.id));
+
+    for (const p of papers) {
+      const id = paperId(p);
+      if (!id) continue;
+      if (isFirstBaseline) {
+        state.seenIds.add(id);
+        // On a brand-new device, still surface recent AI-daily papers (last 7 days)
+        if (isRecentAiDaily(p) && !existingNotifIds.has(id)) {
+          newlyAdded.push(p);
+        }
+      } else if (!state.seenIds.has(id)) {
+        state.seenIds.add(id);
+        if (!existingNotifIds.has(id)) {
+          newlyAdded.push(p);
+        }
+      }
+    }
+
+    if (newlyAdded.length) {
+      const items = newlyAdded.map((p) => ({
+        id: paperId(p),
+        citationKey: p.citationKey || "",
+        title: p.title || "(Untitled)",
+        journal: p.journal || "",
+        publishDate: p.publishDate || "",
+        pdfUrl: p.pdfUrl || "",
+        doiLink: p.doiLink || "",
+        keywords: p.keywords || [],
+        discoveredAt: nowIso,
+        read: false,
+      }));
+      state.notifications = [...items, ...state.notifications].slice(0, 100);
+    }
+
+    saveNotifications();
+    renderNotifBadge();
+    return newlyAdded.length;
+  }
+
+  function unreadNotifCount() {
+    return state.notifications.reduce((acc, n) => acc + (n.read ? 0 : 1), 0);
+  }
+
+  function renderNotifBadge() {
+    const unread = unreadNotifCount();
+    el.notifBadge.textContent = unread > 99 ? "99+" : String(unread);
+    el.notifBadge.classList.toggle("hidden", unread === 0);
+    el.notifBtn.classList.toggle("has-unread", unread > 0);
+  }
+
+  function openNotifModal() {
+    renderNotifModal();
+    el.notifModal.classList.remove("hidden");
+  }
+
+  function closeNotifModal() {
+    el.notifModal.classList.add("hidden");
+  }
+
+  function renderNotifModal() {
+    const unread = unreadNotifCount();
+    el.notifUnreadSummary.textContent = unread
+      ? `${unread} unread · ${state.notifications.length} total`
+      : state.notifications.length
+      ? `All caught up · ${state.notifications.length} recent`
+      : "No newly added papers yet";
+
+    el.markAllReadBtn.disabled = unread === 0;
+    el.clearNotifBtn.disabled = state.notifications.length === 0;
+    el.filterNewInListBtn.classList.toggle("hidden", state.notifications.length === 0);
+
+    if (!state.notifications.length) {
+      el.notifList.innerHTML =
+        '<div class="notif-empty">When new papers are added to <strong>Literature_Library</strong> (by your daily grabber or manually) and synced, they will appear here.</div>';
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of state.notifications) {
+      const div = document.createElement("div");
+      div.className = `notif-item ${item.read ? "" : "unread"}`;
+
+      const kws = item.keywords || [];
+      const tagsHtml = [];
+      for (const kw of kws) {
+        const low = kw.toLowerCase();
+        if (low === "ai-daily" || low === "q1" || low === "q2") {
+          tagsHtml.push(`<span class="notif-tag">${escapeHtml(kw)}</span>`);
+        } else if (low === "pdf-needed") {
+          tagsHtml.push(`<span class="notif-tag pdf-needed">PDF needed</span>`);
+        }
+      }
+      if (!item.pdfUrl && !kws.some((k) => k.toLowerCase() === "pdf-needed")) {
+        tagsHtml.push('<span class="notif-tag pdf-needed">No PDF linked</span>');
+      }
+
+      const pdfHref = safeHttpUrl(item.pdfUrl);
+      const doiHref = safeHttpUrl(item.doiLink);
+      const when = formatSyncTime(item.discoveredAt);
+
+      div.innerHTML = `
+        <div class="notif-item-head">
+          <button type="button" class="notif-paper-btn">
+            ${item.read ? "" : '<span class="notif-dot" aria-hidden="true"></span>'}${escapeHtml(item.title)}
+          </button>
+        </div>
+        <div class="notif-item-meta">
+          ${item.journal ? `<span class="meta-journal">${escapeHtml(item.journal)}</span>` : ""}
+          ${item.publishDate ? `<span>${escapeHtml(item.publishDate)}</span>` : ""}
+          ${when ? `<span>Synced ${escapeHtml(when)}</span>` : ""}
+          ${tagsHtml.join("")}
+        </div>
+        <div class="notif-item-actions">
+          ${pdfHref ? `<a class="doi-link" href="${escapeHtml(pdfHref)}" target="_blank" rel="noopener noreferrer">Open PDF ↗</a>` : ""}
+          ${doiHref ? `<a class="doi-link" href="${escapeHtml(doiHref)}" target="_blank" rel="noopener noreferrer">DOI ↗</a>` : ""}
+          ${item.read ? "" : '<button type="button" class="link-btn mark-one-read">Mark read</button>'}
+        </div>
+      `;
+
+      div.querySelector(".notif-paper-btn").addEventListener("click", () => {
+        item.read = true;
+        saveNotifications();
+        renderNotifBadge();
+        closeNotifModal();
+        jumpToPaper(item.id);
+      });
+
+      const markOne = div.querySelector(".mark-one-read");
+      if (markOne) {
+        markOne.addEventListener("click", () => {
+          item.read = true;
+          saveNotifications();
+          renderNotifBadge();
+          renderNotifModal();
+        });
+      }
+
+      frag.appendChild(div);
+    }
+
+    el.notifList.innerHTML = "";
+    el.notifList.appendChild(frag);
+  }
+
+  function jumpToPaper(id) {
+    // Clear filters so target paper is guaranteed visible
+    state.query = "";
+    state.filterStatus = "";
+    state.filterType = "";
+    state.filterJournal = "";
+    state.filterYear = "";
+    state.filterKeyword = "";
+    state.filterNewIds = null;
+    el.searchInput.value = "";
+    el.filterStatus.value = "";
+    el.filterType.value = "";
+    el.filterJournal.value = "";
+    el.filterYear.value = "";
+    state.expandedAbs.add(id);
+
+    applyFiltersAndRender();
+    const idx = state.filtered.findIndex((p) => paperId(p) === id);
+    if (idx >= state.visibleCount) {
+      state.visibleCount = idx + 10;
+      renderPaperList(parseQueryTerms(state.query));
+    }
+    const card = document.querySelector(`.paper-item[data-pid="${CSS.escape(id)}"]`);
+    if (card) {
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+      card.classList.add("just-focused");
+      setTimeout(() => card.classList.remove("just-focused"), 2400);
+    }
+  }
+
   // ---------- Apps Script Two-Way Sync ----------
 
   async function apiGet(action) {
@@ -303,12 +550,17 @@
       state.spreadsheetUrl = data.spreadsheetUrl || state.spreadsheetUrl || DEFAULT_SHEET_URL;
       state.syncedAt = data.syncedAt || new Date().toISOString();
       updateSheetLink();
+      const newlyDiscovered = recordNewPapersFromSync(state.papers);
       saveCache();
       populateFilterOptions();
       applyFiltersAndRender();
       updateHeaderMeta();
 
-      if (!silent) {
+      if (newlyDiscovered > 0) {
+        showToast(
+          `${newlyDiscovered} new paper${newlyDiscovered === 1 ? "" : "s"} added — click 🔔 New to review`
+        );
+      } else if (!silent) {
         const diff = state.papers.length - prevCount;
         const delta =
           prevCount > 0 && diff !== 0
@@ -479,6 +731,9 @@
         const hasKw = (p.keywords || []).some((k) => k.toLowerCase() === kwFilterLower);
         if (!hasKw) return false;
       }
+      if (state.filterNewIds && !state.filterNewIds.has(paperId(p))) {
+        return false;
+      }
 
       if (terms.length) {
         const kwAbsHaystack = `${(p.keywords || []).join(" ")} ${p.abstract || ""}`.toLowerCase();
@@ -531,7 +786,8 @@
         state.filterType ||
         state.filterJournal ||
         state.filterYear ||
-        state.filterKeyword
+        state.filterKeyword ||
+        state.filterNewIds
     );
     el.clearSearchBtn.classList.toggle("hidden", !state.query);
     el.resetFiltersBtn.classList.toggle("hidden", !hasFilters);
@@ -548,6 +804,13 @@
       el.activeKeywordFilter.classList.remove("hidden");
       $("clearKwFilterBtn").addEventListener("click", () => {
         state.filterKeyword = "";
+        applyFiltersAndRender();
+      });
+    } else if (state.filterNewIds) {
+      el.activeKeywordFilter.innerHTML = `Filter: <strong>Newly added papers</strong> <button type="button" id="clearKwFilterBtn" aria-label="Remove new papers filter">×</button>`;
+      el.activeKeywordFilter.classList.remove("hidden");
+      $("clearKwFilterBtn").addEventListener("click", () => {
+        state.filterNewIds = null;
         applyFiltersAndRender();
       });
     } else {
@@ -1006,6 +1269,7 @@
       state.filterJournal = "";
       state.filterYear = "";
       state.filterKeyword = "";
+      state.filterNewIds = null;
       el.searchInput.value = "";
       el.filterStatus.value = "";
       el.filterType.value = "";
@@ -1026,6 +1290,34 @@
     el.showAllBtn.addEventListener("click", () => {
       state.visibleCount = state.filtered.length;
       renderPaperList(parseQueryTerms(state.query));
+    });
+
+    el.notifBtn.addEventListener("click", openNotifModal);
+    el.closeNotifBtn.addEventListener("click", closeNotifModal);
+    el.notifModal.addEventListener("click", (e) => {
+      if (e.target === el.notifModal) closeNotifModal();
+    });
+    el.filterNewInListBtn.addEventListener("click", () => {
+      const unreadIds = state.notifications.filter((n) => !n.read).map((n) => n.id);
+      const targetIds = unreadIds.length ? unreadIds : state.notifications.map((n) => n.id);
+      state.filterNewIds = new Set(targetIds);
+      state.filterKeyword = "";
+      closeNotifModal();
+      applyFiltersAndRender();
+    });
+    el.markAllReadBtn.addEventListener("click", () => {
+      for (const n of state.notifications) n.read = true;
+      saveNotifications();
+      renderNotifBadge();
+      renderNotifModal();
+    });
+    el.clearNotifBtn.addEventListener("click", () => {
+      state.notifications = [];
+      state.filterNewIds = null;
+      saveNotifications();
+      renderNotifBadge();
+      renderNotifModal();
+      applyFiltersAndRender();
     });
 
     el.themeToggleBtn.addEventListener("click", () => {
@@ -1049,11 +1341,17 @@
       if (e.target === el.settingsModal) closeSettingsModal();
     });
 
-    // Keyboard shortcuts: "/" focuses search, "Escape" closes modal
+    // Keyboard shortcuts: "/" focuses search, "Escape" closes modals
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !el.settingsModal.classList.contains("hidden")) {
-        closeSettingsModal();
-        return;
+      if (e.key === "Escape") {
+        if (!el.notifModal.classList.contains("hidden")) {
+          closeNotifModal();
+          return;
+        }
+        if (!el.settingsModal.classList.contains("hidden")) {
+          closeSettingsModal();
+          return;
+        }
       }
       if (
         e.key === "/" &&
@@ -1084,6 +1382,7 @@
   async function init() {
     initTheme();
     loadConfig();
+    loadNotifications();
     bindGlobalEvents();
 
     // Register Service Worker for PWA installability & offline shell caching (HTTP/HTTPS only)
@@ -1106,6 +1405,11 @@
     }
 
     updateSheetLink();
+    if (state.papers.length) {
+      recordNewPapersFromSync(state.papers);
+    } else {
+      renderNotifBadge();
+    }
     populateFilterOptions();
     applyFiltersAndRender();
     updateHeaderMeta();
